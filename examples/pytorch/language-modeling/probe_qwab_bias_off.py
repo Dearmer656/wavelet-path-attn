@@ -145,6 +145,9 @@ def hook(self, probs, future, layer_idx):
     d["rowsum"] = p.sum(-1).float().cpu().numpy()
     d["pre4"] = p[:, :4].sum(-1).float().cpu().numpy()
     d["pre512"] = p[:, :PREFIX_FAR].sum(-1).float().cpu().numpy()
+    # PAT-310 exp1 (attention vs length): distance-binned mass and entropy of the row
+    d["last512"] = p[:, max(0, r + 1 - PREFIX_FAR):].sum(-1).float().cpu().numpy()
+    d["entropy"] = (-(p * torch.log(p.clamp_min(1e-300))).sum(-1)).float().cpu().numpy()
     c0, c1 = CUR["ctx"]
     masks = CUR["masks"]                                                # dict name -> bool tensor [r+1]
     for nm, m in masks.items():
