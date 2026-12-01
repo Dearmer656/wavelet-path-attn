@@ -108,10 +108,15 @@ def build_eval_input(ex, tok, block_size, bucket_size, respect_doc_order):
     for t, _ in sf:
         if t not in titles: titles.append(t)
     spans = {t: [] for t in titles}
+    t2s = rc._build_title2sents(ex)
+    span_ok = True
     for (t, sid, is_sup, s, e) in layout:
-        if is_sup: spans[t].append((c0 + s, c0 + e))
+        if is_sup:
+            spans[t].append((c0 + s, c0 + e))
+            # alignment check: the span's tokens in the final prompt decode to exactly "title: sentence"
+            span_ok &= tok.decode(ids[c0 + s:c0 + e]) == f"{t}: {t2s[t][sid]}"
     return dict(ids=ids + [tok.pad_token_id] * pad, attn=[1] * L + [0] * pad, r=len(prompt) - 1,
-                ans_ids=ans_ids, ctx=(c0, c0 + len(ctx_ids)), titles=titles, spans=spans, T_real=L)
+                ans_ids=ans_ids, ctx=(c0, c0 + len(ctx_ids)), titles=titles, spans=spans, T_real=L, span_ok=span_ok)
 
 
 def index_rows(path, L, tok, block_size, bucket_size, respect_doc_order):
@@ -247,7 +252,7 @@ def main():
         ev_starts = [min(s for s, _ in b["spans"][t]) for t in b["titles"] if b["spans"][t]]
         ev_ends = [max(e for _, e in b["spans"][t]) for t in b["titles"] if b["spans"][t]]
         c0, c1 = b["ctx"]
-        rec = dict(idx=idx, _id=raw["_id"], r=r, T_real=b["T_real"], ctx=[c0, c1],
+        rec = dict(idx=idx, _id=raw["_id"], r=r, T_real=b["T_real"], ctx=[c0, c1], span_ok=bool(b["span_ok"]),
                    ev_start=min(ev_starts), ev_end=max(ev_ends),
                    ev_start_pct=(min(ev_starts) - c0) / max(1, c1 - c0),
                    placement_meta=float(raw["meta"].get("placement_actual_pct", -1.0)),
@@ -265,7 +270,7 @@ def main():
             print(f"[{a.model}/{a.cond}/{a.placement}] {len(recs)}/{len(want)} {time.time()-t0:.0f}s", flush=True)
     out.write_text(json.dumps(dict(model=a.model, cond=a.cond, L=a.L, placement=a.placement, recs=recs)))
     f1m = np.mean([x["f1"] for x in recs]) if recs else float("nan")
-    msg = f"[done] {out.name} n={len(recs)} F1={100*f1m:.2f}"
+    msg = f"[done] {out.name} n={len(recs)} F1={100*f1m:.2f} span_ok={np.mean([x['span_ok'] for x in recs]) if recs else 0:.3f}"
     cmp = [x for x in recs if "stored_match_pred" in x]
     if cmp:
         msg += (f" stored: label_match={np.mean([x['stored_match_label'] for x in cmp]):.3f}"
