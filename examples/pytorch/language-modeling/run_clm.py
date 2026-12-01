@@ -3396,8 +3396,10 @@ def _reorder_context_for_target_placement(ex, target_pct: float):
 
 
 def build_context_budgeted(ex, budget_tokens: int, prefer_same_title: bool = True, min_tokens: int = 0,
-                            respect_doc_order: bool = False, support_offset_range=(0, 0)):
+                            respect_doc_order: bool = False, support_offset_range=(0, 0), return_layout: bool = False):
     """
+    return_layout (PAT-310 probe, default False = unchanged return value): if True, also return a list of
+    (title, sent_id, is_support, start, end) token spans of each selected sentence within context_token_ids.
     Always include supporting sentences. Then add shortest sentences until budget is hit.
     If prefer_same_title: fill from titles that appear in supporting_facts first.
     If min_tokens>0, do a second pass (longest-first) to try reaching the minimum length without exceeding budget.
@@ -3529,10 +3531,15 @@ def build_context_budgeted(ex, budget_tokens: int, prefer_same_title: bool = Tru
         selected = front + sup + [x for x in fill if (x[0], x[1]) not in front_keys]
     context_text = "\n".join([x[2] for x in selected])
     context_ids = []
+    layout = []
+    sf_keys = set(sf_pairs)
     for i, x in enumerate(selected):
         if i > 0:
             context_ids.extend(newline_ids)
+        layout.append((x[0], x[1], (x[0], x[1]) in sf_keys, len(context_ids), len(context_ids) + len(x[3])))
         context_ids.extend(x[3])
+    if return_layout:
+        return context_text, context_ids, "ok", layout
     return context_text, context_ids, "ok"
 
 @dataclass
