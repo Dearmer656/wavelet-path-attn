@@ -209,6 +209,7 @@ def main():
     out = Path(a.out); out.parent.mkdir(parents=True, exist_ok=True)
     dev = torch.device("cuda")
     rc.GLOBAL_TOKENIZER = AutoTokenizer.from_pretrained("gpt2"); tok = rc._get_tokenizer()
+    tok.pad_token = tok.eos_token  # as run_clm.py does before building hotpot eval inputs
     want = set(json.load(open(a.ids)))
     stored = {}
     if a.records:
