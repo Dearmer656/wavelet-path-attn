@@ -18,11 +18,13 @@ from transformers import AutoTokenizer  # noqa: E402
 
 L = int(MYARGS[1]) if len(MYARGS) > 1 else 4096
 out = Path(MYARGS[2] if len(MYARGS) > 2 else "/cl/work5/hongyu-s/tmp_pat310/qwab_offbias/ids")
+DATA = MYARGS[3] if len(MYARGS) > 3 else P.DATA
+PLACEMENTS = MYARGS[4].split(",") if len(MYARGS) > 4 else ["front", "doc"]
 out.mkdir(parents=True, exist_ok=True)
-P.rc.GLOBAL_TOKENIZER = AutoTokenizer.from_pretrained("gpt2"); tok = P.rc._get_tokenizer()
-for placement in ("front", "doc"):
+P.rc.GLOBAL_TOKENIZER = AutoTokenizer.from_pretrained("gpt2"); tok = P.rc._get_tokenizer(); tok.pad_token = tok.eos_token
+for placement in PLACEMENTS:
     rows = []
-    for idx, raw, b in P.index_rows(P.DATA, L, tok, L, 512, placement == "doc"):
+    for idx, raw, b in P.index_rows(DATA, L, tok, L, 512, placement == "doc"):
         c0, c1 = b["ctx"]
         st = min(min(s for s, _ in b["spans"][t]) for t in b["titles"] if b["spans"][t])
         rows.append(dict(idx=idx, _id=raw["_id"], pmeta=float(raw["meta"].get("placement_actual_pct", -1.0)),
@@ -31,6 +33,8 @@ for placement in ("front", "doc"):
     N = len(rows)
     if placement == "front":
         sel = sorted(np.random.RandomState(0).choice(N, 500, replace=False).tolist())
+        sel1000 = sorted(np.random.RandomState(0).choice(N, 1000, replace=False).tolist())
+        (out / f"front1000_L{L}.json").write_text(json.dumps(sel1000))
         (out / f"front500_L{L}.json").write_text(json.dumps(sel))
         (out / f"front50_L{L}.json").write_text(json.dumps(sel[::10]))
         st = np.array([r["ev_start"] for r in rows])

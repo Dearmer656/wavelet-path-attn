@@ -79,7 +79,7 @@ def to_hf_record(rec):
             "placement_pct": float(rec["meta"].get("placement_actual_pct", -1.0))}
 
 
-def build_eval_input(ex, tok, block_size, bucket_size, respect_doc_order):
+def build_eval_input(ex, tok, block_size, bucket_size, respect_doc_order, offset=0):
     q, gold = ex.get("question", ""), ex.get("answer", "")
     if not isinstance(q, str) or not isinstance(gold, str) or len(gold.strip()) == 0:
         return None
@@ -92,7 +92,7 @@ def build_eval_input(ex, tok, block_size, bucket_size, respect_doc_order):
     lower = max(0, block_size - bucket_size) if bucket_size > 0 else 0
     min_ctx = max(0, (lower + 1) - (len(prefix_ids) + len(suffix_ids) + len(ans_ids) + 1))
     out = rc.build_context_budgeted(ex, budget_context, prefer_same_title=True, min_tokens=min_ctx,
-                                    respect_doc_order=respect_doc_order, support_offset_range=(0, 0), return_layout=True)
+                                    respect_doc_order=respect_doc_order, support_offset_range=(offset, offset), return_layout=True)
     if out[0] is None:
         return None
     _, ctx_ids, _, layout = out
@@ -119,14 +119,14 @@ def build_eval_input(ex, tok, block_size, bucket_size, respect_doc_order):
                 ans_ids=ans_ids, ctx=(c0, c0 + len(ctx_ids)), titles=titles, spans=spans, T_real=L, span_ok=span_ok)
 
 
-def index_rows(path, L, tok, block_size, bucket_size, respect_doc_order):
+def index_rows(path, L, tok, block_size, bucket_size, respect_doc_order, offset=0):
     """Yields (eval_index, raw_record, built) in eval order (non-discarded rows only)."""
     idx = 0
     with open(path) as f:
         for line in f:
             rec = json.loads(line)
             if rec["meta"]["target_total_tokens"] != L: continue
-            b = build_eval_input(to_hf_record(rec), tok, block_size, bucket_size, respect_doc_order)
+            b = build_eval_input(to_hf_record(rec), tok, block_size, bucket_size, respect_doc_order, offset)
             if b is None: continue
             yield idx, rec, b
             idx += 1
@@ -183,14 +183,45 @@ def hook(self, probs, future, layer_idx):
     CAP[lid] = d
 
 
-def load_model(name, cond, dev, verify):
+GRAFT_GROUPS = {  # parameter-name patterns for weight grafting (same architecture, same pretrained init)
+    "trans": r"\.attn\.core\.(w_proj|bt_proj)\.",   # PaTH transition: Householder directions w and beta
+    "qk": r"\.attn\.core\.(q_proj|k_proj)\.",
+    "vo": r"\.attn\.core\.(v_proj|o_proj)\.",
+    "mlp": r"\.mlp\.",
+    "ln": r"(\.ln_1\.|\.ln_2\.|^transformer\.ln_f\.)",
+    "emb": r"^transformer\.wte\.",
+}
+
+
+def graft(model, donor_name, spec):
+    """Copy donor parameters into model for groups in spec, e.g. 'trans' or 'trans@0-7,mlp'. Returns #tensors copied."""
+    from safetensors.torch import load_file
+    donor = load_file(str(MODELS[donor_name] / "checkpoint-15000" / "model.safetensors"))
+    sd = model.state_dict()
+    n = 0
+    for g in spec.split(","):
+        name, _, lr = g.partition("@")
+        lo, hi = (int(x) for x in lr.split("-")) if lr else (0, 10 ** 9)
+        rx = re.compile(GRAFT_GROUPS[name])
+        for k, v in donor.items():
+            if not rx.search(k): continue
+            mm = re.search(r"\.h\.(\d+)\.", k)
+            if mm and not (lo <= int(mm.group(1)) <= hi): continue
+            if name == "ln" and not mm and lr: continue
+            assert k in sd and sd[k].shape == v.shape, k
+            sd[k].copy_(v.to(sd[k].device, sd[k].dtype)); n += 1
+    return n
+
+
+def load_model(name, cond, dev, verify, impl="pytorch"):
     ck = MODELS[name] / "checkpoint-15000"
     cfg = AutoConfig.from_pretrained(ck); apply_supply_cfg(cfg, ck.parent)
     if not hasattr(cfg, "wavelet_ctxscale_k"):  # PaTH baseline: ckpt carries unused K=8 ctxscale params
         cfg.wavelet_ctxscale_k = 8
         mx = getattr(cfg, "wavelet_ctxscale_scale_max_exp", 14.0)
         if not isinstance(mx, (list, tuple)): cfg.wavelet_ctxscale_scale_max_exp = [float(mx)] * 8
-    cfg.attn_implementation = "path_attn"; cfg.path_attn_impl = "pytorch"
+    # impl="triton": parallel_path_attn, which never applies the QWAB bias (= bias off); attention rows not captured
+    cfg.attn_implementation = "path_attn"; cfg.path_attn_impl = impl
     cfg.wavelet_logit_bias_log_every = 10 ** 9; cfg.wavelet_ctxscale_eval_log_once = False
     if cond == "off":
         cfg.wavelet_logit_bias_eval_mult = 0.0
@@ -212,6 +243,11 @@ def main():
     ap.add_argument("--ids", required=True, help="json file: list of eval indices to run")
     ap.add_argument("--records", default="", help="stored eval records jsonl to compare predictions against")
     ap.add_argument("--verify", action="store_true")
+    ap.add_argument("--impl", choices=["pytorch", "triton"], default="pytorch")
+    ap.add_argument("--data", default=DATA, help="hotpot_long jsonl (e.g. the L16384 large_pool file)")
+    ap.add_argument("--offset", type=int, default=0, help="move the supporting block to start this many context tokens in")
+    ap.add_argument("--graft_from", default="", help="donor model name for weight grafting")
+    ap.add_argument("--graft", default="", help="groups to graft from donor, e.g. trans or trans@0-7,mlp")
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
     out = Path(a.out); out.parent.mkdir(parents=True, exist_ok=True)
@@ -224,10 +260,14 @@ def main():
         for line in open(a.records):
             x = json.loads(line); stored[int(x["sample_index"])] = x
     pa.PaTHAttention._maybe_capture_entmax_attention_stats = hook
-    model, layers = load_model(a.model, a.cond, dev, a.verify)
+    model, layers = load_model(a.model, a.cond, dev, a.verify, a.impl)
+    if a.graft:
+        n = graft(model, a.graft_from, a.graft)
+        print(f"[graft] copied {n} tensors from {a.graft_from} groups={a.graft} into {a.model}", flush=True)
+    capture = a.impl == "pytorch"
     nL = len(layers)
     recs, t0 = [], time.time()
-    for idx, raw, b in index_rows(DATA, a.L, tok, a.L, a.bucket, a.placement == "doc"):
+    for idx, raw, b in index_rows(a.data, a.L, tok, a.L, a.bucket, a.placement == "doc", a.offset):
         if idx not in want: continue
         r = b["r"]
         masks = {}
@@ -239,13 +279,14 @@ def main():
         masks["all"] = masks["A"] | masks["B"]
         CUR.clear(); CUR.update(r=r, ctx=b["ctx"], masks={k: v.to(dev) for k, v in masks.items()}, verify=a.verify)
         CAP.clear()
-        for m in layers: m._pat_g0_cap = {} if a.cond in ("on", "off") else None
+        for m in layers: m._pat_g0_cap = {} if (capture and a.cond in ("on", "off")) else None
         ids = torch.tensor([b["ids"]], device=dev); attn = torch.tensor([b["attn"]], device=dev)
         with torch.no_grad():
             logits = model(input_ids=ids, attention_mask=attn).logits[0]
-        assert sorted(CAP) == list(range(nL)), sorted(CAP)
+        if capture:
+            assert sorted(CAP) == list(range(nL)), sorted(CAP)
         gate = None
-        if a.cond in ("on", "off"):
+        if capture and a.cond in ("on", "off"):
             gate = [float(m._pat_g0_cap["g0_gate"][-1][1][0, r, 0]) for m in layers]
             for m in layers: m._pat_g0_cap = None
         na = len(b["ans_ids"])
@@ -262,7 +303,8 @@ def main():
                    n_ev_tok={k: int(v.sum()) for k, v in masks.items()},
                    pred_ids=pred_ids, label_ids=b["ans_ids"], f1=f1, em=em, gate=gate,
                    layers={k: np.stack([CAP[l][k] for l in range(nL)]).round(6).tolist()
-                           for k in CAP[0] if all(k in CAP[l] for l in range(nL))})
+                           for k in (CAP[0] if CAP else {}) if all(k in CAP[l] for l in range(nL))},
+                   offset=a.offset, impl=a.impl, graft=(a.graft_from + ":" + a.graft) if a.graft else "")
         if idx in stored:
             s = stored[idx]
             rec["stored_match_label"] = s["label_ids"] == b["ans_ids"]
