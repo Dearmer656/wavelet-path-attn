@@ -65,12 +65,12 @@ def region_mean(arr, mask, lg):
 
 for k in MET:
     sc = 100 if k in PCT else 1
-    lines += [f"## {k}", "", "| Query region | Layers | A | B | C | B − C | A − B |", "|---|---|---|---|---|---|---|"]
+    lines += [f"## {k}", "", "| Query region | Layers | QWAB (A) | PaTH (C) | **QWAB − PaTH (A − C)** | QWAB bias-off (B) | B − C | A − B |", "|---|---|---|---|---|---|---|---|"]
     for rn, mask in reg.items():
         for gn, lg in GROUPS.items():
             v = {c: np.array([region_mean(runs[(c, s)][0][k], mask, lg) for s in SEEDS]) * sc for c in COND}
             f = lambda x: f"{x.mean():.3f} ± {x.std():.3f}"
-            lines.append(f"| {rn} | {gn} | {f(v['A'])} | {f(v['B'])} | {f(v['C'])} | {f(v['B'] - v['C'])} | {f(v['A'] - v['B'])} |")
+            lines.append(f"| {rn} | {gn} | {f(v['A'])} | {f(v['C'])} | **{f(v['A'] - v['C'])}** | {f(v['B'])} | {f(v['B'] - v['C'])} | {f(v['A'] - v['B'])} |")
     lines.append("")
 
 # curves vs query position
@@ -98,7 +98,7 @@ fig, axs = plt.subplots(len(MET), 1, figsize=(10, 2.6 * len(MET)), sharex=True)
 for r, k in enumerate(MET):
     sc = 100 if k in PCT else 1
     ax = axs[r]
-    for (x, y, col, lab) in (("B", "C", "#3bbbe8", "QWAB(off) − PaTH"), ("A", "C", "#1f6fb4", "QWAB(on) − PaTH"), ("A", "B", "#e07b39", "bias on − off")):
+    for (x, y, col, lab) in (("A", "C", "#1f6fb4", "QWAB − PaTH"), ("B", "C", "#3bbbe8", "QWAB(bias off) − PaTH"), ("A", "B", "#e07b39", "bias on − off")):
         d = np.array([binned(runs[(x, s)][0][k], GROUPS["all layers"]) - binned(runs[(y, s)][0][k], GROUPS["all layers"]) for s in SEEDS]) * sc
         ax.plot(np.arange(nb) * 64, d.mean(0), color=col, label=lab); ax.fill_between(np.arange(nb) * 64, d.mean(0) - d.std(0), d.mean(0) + d.std(0), color=col, alpha=0.2)
     ax.axhline(0, color="k", lw=0.5); ax.set_title(f"{k}: difference vs query position (all layers)", fontsize=9); ax.grid(alpha=0.3)
@@ -113,7 +113,7 @@ def tv(x, y):
 lines += ["## Block-level total variation between attention distributions (64-token key bins), mean over queries and samples", "",
           "| Pair | layers 0-7 | layers 8-15 | layers 16-23 | all layers |", "|---|---|---|---|---|"]
 tv_curves = {}
-for (x, y, nm) in (("B", "C", "QWAB(off) vs PaTH"), ("A", "C", "QWAB(on) vs PaTH"), ("A", "B", "QWAB on vs off")):
+for (x, y, nm) in (("A", "C", "QWAB vs PaTH"), ("B", "C", "QWAB(bias off) vs PaTH"), ("A", "B", "QWAB on vs off")):
     vals = {gn: [] for gn in GROUPS}
     curv = []
     for s in SEEDS:
@@ -139,7 +139,7 @@ ax.set_xlabel("query position"); ax.set_ylabel("block TV"); ax.grid(alpha=0.3); 
 fig.tight_layout(); fig.savefig(OUT / "tv_by_query_position.png", dpi=150); fig.savefig(OUT / "tv_by_query_position.pdf")
 
 fig, axs = plt.subplots(2, 3, figsize=(15, 9))
-for r, (x, y, nm) in enumerate((("B", "C", "QWAB(off) − PaTH"), ("A", "B", "bias on − off"))):
+for r, (x, y, nm) in enumerate((("A", "C", "QWAB − PaTH"), ("B", "C", "QWAB(bias off) − PaTH"))):
     for cidx, (gn, lg) in enumerate(list(GROUPS.items())[:3]):
         d = np.mean([np.nanmean(runs[(x, s)][0]["blocks"][:, lg] - runs[(y, s)][0]["blocks"][:, lg], axis=(0, 1)) for s in SEEDS], 0)
         v = np.nanmax(np.abs(d)) or 1.0
